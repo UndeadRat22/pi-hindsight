@@ -76,7 +76,7 @@ retain_enabled = false
 
 Or use the interactive `/hindsight settings` command.
 
-Manual tools (`hindsight_recall`, `hindsight_retain`, `hindsight_reflect`) remain available regardless.
+Manual tools (`hindsight_recall`, `hindsight_retain`, `hindsight_reflect`, and the memory management tools) remain available regardless.
 
 ### Home directory handling
 
@@ -103,6 +103,21 @@ With this set, sessions started from the home directory use only the global bank
 - `hindsight_recall`: Pull additional context from memory on demand.
 - `hindsight_retain`: Force-save a specific insight.
 - `hindsight_reflect`: Ask Hindsight to synthesize an answer from your memories (server-side reasoning).
+- `hindsight_list_memories`: Browse and search what a bank actually holds, with filters for fact type, tags, state, and source document.
+- `hindsight_get_memory`: Read one memory in full (text, type, state, tags, entities, source document).
+- `hindsight_update_memory`: Correct a memory's text or classification, retire it (`state=invalidated`), or restore it (`state=valid`).
+- `hindsight_forget`: Retire one memory from recall and consolidation. Kept for audit, so it can be restored.
+- `hindsight_delete_document`: Permanently delete a source document and every memory extracted from it (requires `confirm=true`).
+
+### Managing memories
+
+Memory is inspectable. Memories live in banks; auto-retain writes each session as a document, and Hindsight extracts facts and observations from it.
+
+- **Facts are editable.** World and experience facts can be rewritten, reclassified, or invalidated. Invalidating is a soft delete: the memory drops out of recall and consolidation but is kept for audit and can be restored.
+- **Observations are derived.** Hindsight builds observations from facts, so they are read-only. Fix or forget the source fact, or delete its document, and the observations follow.
+- **Documents cascade.** Deleting a document removes every memory extracted from it and cannot be undone. The tool requires `confirm=true`; the interactive browser asks first.
+
+Browse from chat with `/hindsight memories`, or let the agent use the tools. Both default to the active project bank (or the global bank in the home directory when `homedir_project = false`); pass a bank id to manage another bank.
 
 ## Configuration
 
@@ -183,6 +198,21 @@ Debug log: disabled (set HINDSIGHT_DEBUG=1 to enable)
 
 ### `/hindsight stats`
 Memory, entity, and document counts for all active banks.
+
+### `/hindsight memories [bank]`
+Interactive browser for stored memories. Pick a bank (when more than one is active), page through what is stored, search by substring, then open a memory to:
+
+- read its full text, type, state, tags, entities, and source document
+- edit its text (facts only)
+- forget it (invalidate) or restore it
+- delete its source document (cascades; asks for confirmation)
+
+```
+/hindsight memories
+→ hermes: 95 memories (1-20)
+→ 4. The user prefers tabs over spaces [world]
+→ Edit text / Forget (invalidate) / Delete source document / Back
+```
 
 ### `/hindsight settings`
 Interactive settings menu. View all current settings with their source (global, project, or default), toggle boolean settings, edit text values, and choose where to save (project or global config). When running from the home directory, saves go to global config only.
@@ -269,7 +299,7 @@ This section aims to help you pick the right one. Both are good.
 | Backend required | Self-hosted Hindsight server + Postgres (pgvector) + embedding API | Same |
 | Extra dependencies | None (raw `fetch`) | `@vectorize-io/hindsight-client` SDK |
 | Config format | `.ini` | JSON |
-| Codebase | Single file (~450 LOC) | Multi-file modular (~1500 LOC) |
+| Codebase | Single file (~2,000 LOC) | Multi-file modular (~1500 LOC) |
 
 ### Recall
 
@@ -333,8 +363,8 @@ This section aims to help you pick the right one. Both are good.
 | Config inspection | `/hindsight config` shows current values                    | `/hindsight:where` shows which file won precedence                                    |
 | Setup experience  | Manual: edit config file, run `/hindsight status`           | Interactive: `/hindsight:setup` wizard                                                |
 | Diagnostics       | `/hindsight status` (health + hooks + log tail)             | `/hindsight:doctor` (preflight), `/hindsight:status` (runtime)                        |
-| Manual tools      | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` | `hindsight_search`, `hindsight_context`, `hindsight_retain`, `hindsight_bank_profile` |
-| Commands          | 3 (`status`, `stats`, `settings`)                             | 10+ (setup, settings, doctor, where, sync, map, mode, config, connect, stats)         |
+| Manual tools      | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect`, `hindsight_list_memories`, `hindsight_get_memory`, `hindsight_update_memory`, `hindsight_forget`, `hindsight_delete_document` | `hindsight_search`, `hindsight_context`, `hindsight_retain`, `hindsight_bank_profile` |
+| Commands          | 5 (`status`, `stats`, `memories`, `settings`, `doctor`)      | 10+ (setup, settings, doctor, where, sync, map, mode, config, connect, stats)         |
 | Performance docs  | Benchmarks, latency analysis, Supabase index guide          | Not included                                                                          |
 
 **What the differences mean:**
@@ -363,6 +393,7 @@ This extension uses raw `fetch` calls against the Hindsight REST API, no SDK dep
 - Per-prompt memory controls matter: `#nomem` to skip, `#global` to route, `#tags` to annotate.
 - You prefer full transcript retention with append-mode documents over turn summaries.
 - You want `hindsight_reflect` for server-side memory synthesis.
+- You want to inspect and curate what memory holds, not just read it: browse, edit, forget, and delete source documents from chat.
 - You want documented performance benchmarks and Supabase index guidance.
 - You prefer zero extra dependencies beyond Pi itself.
 

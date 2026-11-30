@@ -6,8 +6,8 @@
 
 - Recall: `before_agent_start`, blocking, no timeout
 - Retain: `agent_end`, async with `Promise.allSettled`
-- Tools: `hindsight_recall`, `hindsight_retain`, `hindsight_reflect`
-- Commands: `/hindsight [status|stats|config]`
+- Tools: `hindsight_recall`, `hindsight_retain`, `hindsight_reflect`, `hindsight_list_memories`, `hindsight_get_memory`, `hindsight_update_memory`, `hindsight_forget`, `hindsight_delete_document`
+- Commands: `/hindsight [status|stats|memories [bank]|settings|doctor]`
 - Config: `.ini` format (`~/.hindsight/config`)
 - Bank strategy: global + `project-X` always
 - Retain skips trivial prompts; `#nomem`/`#skip` opt-out; `#global`/`#me` opt into global bank retention
@@ -41,3 +41,4 @@
 - **Custom tag extraction** — `#tags` in prompt get passed to Hindsight memory items
 - **Trivial prompt skip** — doesn't retain "ok", "yes", "thanks" etc.
 - **Full transcript retain** — builds user+assistant+tool transcript, not just response summary; uses `document_id` + `update_mode: append` for session continuity
+- **Memory management** — list/get/update/forget tools plus an interactive `/hindsight memories` browser; they don't have curation tools

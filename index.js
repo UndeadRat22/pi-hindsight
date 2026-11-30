@@ -392,6 +392,364 @@ async function getBankStats(config, bank) {
         return null;
     }
 }
+/** Bank used when a management tool/command names none: the same bank retain writes to. */
+export function resolveManageBank(config, bank) {
+    const explicit = bank?.trim();
+    if (explicit)
+        return explicit;
+    if (isHomeDirSession() && config.homedir_project === false)
+        return config.global_bank ?? null;
+    return getProjectBank(config);
+}
+function bankBaseUrl(config, bank) {
+    return `${config.api_url}/v1/default/banks/${encodeURIComponent(bank)}`;
+}
+async function hindsightRequest(config, url, init = {}, fetchImpl = fetch) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+        return await fetchImpl(url, {
+            ...init,
+            headers: {
+                ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
+                "Authorization": `Bearer ${config.api_key || ""}`,
+                ...init.headers,
+            },
+            signal: controller.signal,
+        });
+    }
+    finally {
+        clearTimeout(timeout);
+    }
+}
+async function hindsightError(res) {
+    let detail = "";
+    try {
+        detail = (await res.text()).replace(/\s+/g, " ").trim().slice(0, 300);
+    }
+    catch (_) { }
+    return `Hindsight returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`;
+}
+function errorMessage(e) {
+    if (e instanceof Error) {
+        return e.name === "AbortError" ? "request timed out" : e.message;
+    }
+    return String(e);
+}
+export async function listMemories(config, opts, fetchImpl = fetch) {
+    const params = new URLSearchParams();
+    if (opts.query)
+        params.set("q", opts.query);
+    if (opts.type)
+        params.set("type", opts.type);
+    for (const tag of opts.tags ?? [])
+        params.append("tags", tag);
+    // Server default is 'any', which also matches untagged rows; strict is what a tag filter means.
+    if (opts.tags?.length)
+        params.set("tags_match", opts.tagsMatch || "any_strict");
+    if (opts.state)
+        params.set("state", opts.state);
+    if (opts.documentId)
+        params.set("document_id", opts.documentId);
+    params.set("limit", String(opts.limit ?? 25));
+    params.set("offset", String(opts.offset ?? 0));
+    const res = await hindsightRequest(config, `${bankBaseUrl(config, opts.bank)}/memories/list?${params.toString()}`, { method: "GET" }, fetchImpl);
+    if (!res.ok)
+        throw new Error(await hindsightError(res));
+    const data = await res.json();
+    return {
+        items: Array.isArray(data.items) ? data.items : [],
+        total: typeof data.total === "number" ? data.total : 0,
+        limit: typeof data.limit === "number" ? data.limit : opts.limit ?? 25,
+        offset: typeof data.offset === "number" ? data.offset : opts.offset ?? 0,
+    };
+}
+export async function getMemory(config, bank, memoryId, fetchImpl = fetch) {
+    const res = await hindsightRequest(config, `${bankBaseUrl(config, bank)}/memories/${encodeURIComponent(memoryId)}`, { method: "GET" }, fetchImpl);
+    if (!res.ok)
+        throw new Error(await hindsightError(res));
+    return await res.json();
+}
+/** Edit a fact or change its curation state (invalidated / valid). Reversible. */
+export async function updateMemory(config, bank, memoryId, changes, fetchImpl = fetch) {
+    const body = {};
+    if (changes.text !== undefined)
+        body.text = changes.text;
+    if (changes.context !== undefined)
+        body.context = changes.context;
+    if (changes.factType !== undefined)
+        body.fact_type = changes.factType;
+    if (changes.entities !== undefined)
+        body.entities = changes.entities;
+    if (changes.state !== undefined)
+        body.state = changes.state;
+    if (changes.reason !== undefined)
+        body.reason = changes.reason;
+    if (body.text === undefined && body.state === undefined) {
+        throw new Error("nothing to update: pass text or state");
+    }
+    const res = await hindsightRequest(config, `${bankBaseUrl(config, bank)}/memories/${encodeURIComponent(memoryId)}`, { method: "PATCH", body: JSON.stringify(body) }, fetchImpl);
+    if (!res.ok)
+        throw new Error(await hindsightError(res));
+    try {
+        return await res.json();
+    }
+    catch (_) {
+        return {};
+    }
+}
+/** Soft-delete: invalidated memories leave recall and consolidation but are kept for audit. */
+export async function forgetMemory(config, bank, memoryId, reason = "forgotten by user", fetchImpl = fetch) {
+    return updateMemory(config, bank, memoryId, { state: "invalidated", reason }, fetchImpl);
+}
+/** Hard delete: removes the document and every memory unit extracted from it. */
+export async function deleteDocument(config, bank, documentId, fetchImpl = fetch) {
+    const res = await hindsightRequest(config, `${bankBaseUrl(config, bank)}/documents/${encodeURIComponent(documentId)}`, { method: "DELETE" }, fetchImpl);
+    if (!res.ok)
+        throw new Error(await hindsightError(res));
+    const data = await res.json();
+    return {
+        memoryUnitsDeleted: typeof data.memory_units_deleted === "number" ? data.memory_units_deleted : 0,
+        message: typeof data.message === "string" ? data.message : "",
+    };
+}
+function truncate(text, max) {
+    const flat = text.replace(/\s+/g, " ").trim();
+    return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+/** List returns `fact_type`; the single-memory GET returns `type`. Normalize both. */
+function memoryFactType(m) {
+    return m?.fact_type ?? m?.type;
+}
+function formatEntities(entities) {
+    if (Array.isArray(entities))
+        return entities.filter(Boolean).join(", ");
+    return typeof entities === "string" ? entities : "";
+}
+function formatTags(tags) {
+    return Array.isArray(tags) ? tags.filter(Boolean).join(", ") : "";
+}
+export function formatMemoryList(page, bank) {
+    if (page.items.length === 0)
+        return `No memories in ${bank}.`;
+    const first = page.offset + 1;
+    const last = page.offset + page.items.length;
+    const lines = [`${bank}: showing ${first}-${last} of ${page.total}`];
+    page.items.forEach((m, i) => {
+        const meta = [
+            memoryFactType(m),
+            m.state === "invalidated" ? "forgotten" : null,
+            typeof (m.mentioned_at || m.date) === "string" && (m.mentioned_at || m.date)
+                ? String(m.mentioned_at || m.date).slice(0, 10)
+                : null,
+        ].filter(Boolean).join(", ");
+        const tags = formatTags(m.tags);
+        lines.push(`${page.offset + i + 1}. ${m.id ?? "?"} [${meta}]${tags ? ` tags=${tags}` : ""}`);
+        lines.push(`   ${truncate(String(m.text ?? ""), 220)}`);
+    });
+    return lines.join("\n");
+}
+export function formatMemory(m, bank) {
+    const lines = [
+        `id: ${m.id ?? "?"}`,
+        `bank: ${bank}`,
+        `type: ${memoryFactType(m) ?? "?"} (state: ${m.state ?? "valid"})`,
+    ];
+    if (m.mentioned_at || m.date)
+        lines.push(`mentioned: ${m.mentioned_at || m.date}`);
+    if (m.document_id)
+        lines.push(`document: ${m.document_id}`);
+    const tags = formatTags(m.tags);
+    if (tags)
+        lines.push(`tags: ${tags}`);
+    const entities = formatEntities(m.entities);
+    if (entities)
+        lines.push(`entities: ${entities}`);
+    if (m.context)
+        lines.push(`context: ${m.context}`);
+    if (m.invalidation_reason)
+        lines.push(`invalidation reason: ${m.invalidation_reason}`);
+    if (Array.isArray(m.source_memory_ids) && m.source_memory_ids.length > 0) {
+        lines.push(`derived from: ${m.source_memory_ids.join(", ")}`);
+    }
+    lines.push("", String(m.text ?? ""));
+    return lines.join("\n");
+}
+function toolOk(text, details = {}) {
+    return { content: [{ type: "text", text }], details };
+}
+function toolError(text) {
+    return { content: [{ type: "text", text }], details: {}, isError: true };
+}
+// ---------------------------------------------------------------------------
+// /hindsight memories - interactive browser
+// ---------------------------------------------------------------------------
+const MEMORY_PAGE_SIZE = 20;
+async function manageMemory(ctx, config, bank, memory) {
+    const id = String(memory.id ?? "");
+    if (!id)
+        return;
+    let current = memory;
+    try {
+        current = await getMemory(config, bank, id);
+    }
+    catch (_) {
+        // Fall back to the list entry (it carries text, type, state, and document).
+    }
+    ctx.ui.notify(formatMemory(current, bank), "info");
+    while (true) {
+        const isObservation = memoryFactType(current) === "observation";
+        const options = [];
+        if (!isObservation) {
+            options.push("Edit text");
+            options.push(current.state === "invalidated" ? "Restore (re-enable recall)" : "Forget (invalidate)");
+        }
+        if (current.document_id)
+            options.push("Delete source document");
+        options.push("← Back");
+        const choice = await ctx.ui.select(`Memory ${id.slice(0, 8)}${isObservation ? " (observation, read-only)" : ""}`, options);
+        if (!choice || choice === "← Back")
+            return;
+        if (choice === "Edit text") {
+            const next = await ctx.ui.input("New memory text:", String(current.text ?? ""));
+            if (!next || next.trim() === "" || next.trim() === current.text)
+                continue;
+            try {
+                await updateMemory(config, bank, id, { text: next.trim() });
+                ctx.ui.notify("Memory text updated. Derived observations were rebuilt.", "info");
+                current = await getMemory(config, bank, id);
+            }
+            catch (e) {
+                ctx.ui.notify(`Update failed: ${errorMessage(e)}`, "error");
+            }
+            continue;
+        }
+        if (choice === "Forget (invalidate)" || choice === "Restore (re-enable recall)") {
+            const forgetting = choice === "Forget (invalidate)";
+            if (forgetting) {
+                const ok = await ctx.ui.confirm("Forget this memory?", "It will stop appearing in recall but is kept for audit. You can restore it later.");
+                if (!ok)
+                    continue;
+            }
+            try {
+                await updateMemory(config, bank, id, forgetting
+                    ? { state: "invalidated", reason: "forgotten via /hindsight memories" }
+                    : { state: "valid" });
+                ctx.ui.notify(forgetting ? "Memory invalidated." : "Memory restored.", "info");
+                current = await getMemory(config, bank, id);
+            }
+            catch (e) {
+                ctx.ui.notify(`Update failed: ${errorMessage(e)}`, "error");
+            }
+            continue;
+        }
+        if (choice === "Delete source document") {
+            const doc = String(current.document_id);
+            const ok = await ctx.ui.confirm("Delete source document?", `Document "${doc}" and every memory extracted from it will be permanently deleted. This cannot be undone.`);
+            if (!ok)
+                continue;
+            try {
+                const result = await deleteDocument(config, bank, doc);
+                ctx.ui.notify(`Deleted document "${doc}" (${result.memoryUnitsDeleted} memory ${result.memoryUnitsDeleted === 1 ? "unit" : "units"} removed).`, "info");
+                return;
+            }
+            catch (e) {
+                ctx.ui.notify(`Delete failed: ${errorMessage(e)}`, "error");
+            }
+        }
+    }
+}
+async function browseMemories(ctx, config, initialBank) {
+    let chosen = initialBank?.trim() || undefined;
+    if (!chosen) {
+        const banks = getRecallBanks(config);
+        if (banks.length === 0) {
+            const fallback = resolveManageBank(config);
+            if (!fallback) {
+                ctx.ui.notify("Hindsight: no bank available. Set global_bank in ~/.hindsight/config.", "error");
+                return;
+            }
+            chosen = fallback;
+        }
+        else if (banks.length === 1) {
+            chosen = banks[0];
+        }
+        else {
+            const choice = await ctx.ui.select("Memory bank", [...banks, "← Cancel"]);
+            if (!choice || choice === "← Cancel")
+                return;
+            chosen = choice;
+        }
+    }
+    const bank = chosen;
+    if (!bank)
+        return;
+    let offset = 0;
+    let query;
+    while (true) {
+        let page;
+        try {
+            page = await listMemories(config, { bank, query, limit: MEMORY_PAGE_SIZE, offset });
+        }
+        catch (e) {
+            ctx.ui.notify(`Failed to list memories: ${errorMessage(e)}`, "error");
+            return;
+        }
+        if (page.items.length === 0) {
+            // Deleted the last entries on this page: step back instead of claiming the bank is empty.
+            if (offset > 0 && page.total > 0) {
+                offset = Math.max(0, offset - MEMORY_PAGE_SIZE);
+                continue;
+            }
+            ctx.ui.notify(query ? `No memories in ${bank} match "${query}".` : `No memories in ${bank}.`, "info");
+            return;
+        }
+        const labels = page.items.map((m, i) => {
+            const meta = [memoryFactType(m), m.state === "invalidated" ? "forgotten" : null].filter(Boolean).join(", ");
+            return `${offset + i + 1}. ${truncate(String(m.text ?? ""), 70)} [${meta}]`;
+        });
+        const actions = [];
+        if (offset > 0)
+            actions.push("← Previous page");
+        if (offset + page.items.length < page.total)
+            actions.push("Next page →");
+        actions.push("Search…");
+        if (query)
+            actions.push("Clear search");
+        actions.push("← Done");
+        const title = `${bank}: ${page.total} ${page.total === 1 ? "memory" : "memories"}`
+            + `${query ? ` matching "${query}"` : ""} (${offset + 1}-${offset + page.items.length})`;
+        const choice = await ctx.ui.select(title, [...labels, ...actions]);
+        if (!choice || choice === "← Done")
+            return;
+        if (choice === "← Previous page") {
+            offset = Math.max(0, offset - MEMORY_PAGE_SIZE);
+            continue;
+        }
+        if (choice === "Next page →") {
+            offset += MEMORY_PAGE_SIZE;
+            continue;
+        }
+        if (choice === "Search…") {
+            const q = await ctx.ui.input("Search memories (text substring):", query || "");
+            if (q === undefined)
+                continue;
+            query = q.trim() || undefined;
+            offset = 0;
+            continue;
+        }
+        if (choice === "Clear search") {
+            query = undefined;
+            offset = 0;
+            continue;
+        }
+        const idx = labels.indexOf(choice);
+        if (idx < 0)
+            continue;
+        await manageMemory(ctx, config, bank, page.items[idx]);
+        // Reload the page: the memory may have changed state or been deleted.
+    }
+}
 const hookStats = {
     sessionStart: {},
     recall: {},
@@ -782,6 +1140,186 @@ export default function hindsightExtension(pi) {
         }
     });
     // -----------------------------------------------------------------------
+    // Memory management tools (browse, inspect, curate, forget)
+    // -----------------------------------------------------------------------
+    const manageConfig = () => getConfig();
+    const manageBank = (config, bank) => {
+        const resolved = resolveManageBank(config, bank);
+        return resolved ?? null;
+    };
+    const NO_BANK = "Hindsight: no bank available. Set global_bank in ~/.hindsight/config.";
+    const NOT_CONFIGURED = "Hindsight not configured.";
+    pi.registerTool({
+        name: "hindsight_list_memories",
+        label: "Hindsight List Memories",
+        description: "Browse the memories stored in a Hindsight bank, with optional text search, fact type, tag, state, and document filters. Use this to see what memory actually holds before correcting or forgetting an entry. Defaults to the project bank; pass bank to inspect the global bank.",
+        parameters: Type.Object({
+            query: Type.Optional(Type.String({ description: "Case-insensitive substring filter on memory text and context" })),
+            type: Type.Optional(Type.String({ description: "Fact type filter: world, experience, or observation" })),
+            tags: Type.Optional(Type.Array(Type.String(), { description: "Only memories carrying these tags" })),
+            tags_match: Type.Optional(Type.String({ description: "How tags must match: any_strict (default, at least one tag, untagged rows excluded), all_strict, exact, any, all" })),
+            state: Type.Optional(Type.String({ description: "Curation state filter: valid or invalidated" })),
+            document_id: Type.Optional(Type.String({ description: "Only memories extracted from this document" })),
+            limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: "Maximum memories to return (default 25)" })),
+            offset: Type.Optional(Type.Integer({ minimum: 0, description: "Pagination offset (default 0)" })),
+            bank: Type.Optional(Type.String({ description: "Bank id. Defaults to the active project bank." })),
+        }),
+        async execute(_id, params) {
+            const p = params;
+            const config = manageConfig();
+            if (!config || !config.api_url)
+                return toolError(NOT_CONFIGURED);
+            const bank = manageBank(config, p.bank);
+            if (!bank)
+                return toolError(NO_BANK);
+            try {
+                const page = await listMemories(config, {
+                    bank,
+                    query: p.query,
+                    type: p.type,
+                    tags: p.tags,
+                    tagsMatch: p.tags_match,
+                    state: p.state,
+                    documentId: p.document_id,
+                    limit: p.limit,
+                    offset: p.offset,
+                });
+                return toolOk(formatMemoryList(page, bank), { bank, total: page.total, offset: page.offset });
+            }
+            catch (e) {
+                return toolError(`Failed to list memories: ${errorMessage(e)}`);
+            }
+        }
+    });
+    pi.registerTool({
+        name: "hindsight_get_memory",
+        label: "Hindsight Get Memory",
+        description: "Read one stored memory by id, including its full text, fact type, curation state, tags, entities, and source document. Use hindsight_list_memories first to find the id.",
+        parameters: Type.Object({
+            memory_id: Type.String({ description: "Memory unit id" }),
+            bank: Type.Optional(Type.String({ description: "Bank id. Defaults to the active project bank." })),
+        }),
+        async execute(_id, params) {
+            const { memory_id, bank: bankArg } = params;
+            const config = manageConfig();
+            if (!config || !config.api_url)
+                return toolError(NOT_CONFIGURED);
+            const bank = manageBank(config, bankArg);
+            if (!bank)
+                return toolError(NO_BANK);
+            try {
+                const memory = await getMemory(config, bank, memory_id);
+                return toolOk(formatMemory(memory, bank), { bank, id: memory_id });
+            }
+            catch (e) {
+                return toolError(`Failed to get memory: ${errorMessage(e)}`);
+            }
+        }
+    });
+    pi.registerTool({
+        name: "hindsight_update_memory",
+        label: "Hindsight Update Memory",
+        description: "Correct a stored memory: rewrite its text, reclassify it, or change its curation state (invalidated to retire it, valid to restore it). Only use when the user asks to fix or forget something. Only world/experience facts can be edited; observations are derived server-side from those facts.",
+        parameters: Type.Object({
+            memory_id: Type.String({ description: "Memory unit id" }),
+            text: Type.Optional(Type.String({ description: "New fact text. Re-embeds the memory and rebuilds its derived observations." })),
+            context: Type.Optional(Type.String({ description: "New context for the fact. An empty string clears it." })),
+            fact_type: Type.Optional(Type.String({ description: "Reclassify as world or experience" })),
+            entities: Type.Optional(Type.Array(Type.String(), { description: "Replace the fact's entities with these names. An empty array detaches all entities." })),
+            state: Type.Optional(Type.String({ description: "invalidated to retire the memory (kept for audit) or valid to restore it" })),
+            reason: Type.Optional(Type.String({ description: "Optional reason recorded with an invalidation" })),
+            bank: Type.Optional(Type.String({ description: "Bank id. Defaults to the active project bank." })),
+        }),
+        async execute(_id, params) {
+            const p = params;
+            if (p.text === undefined && p.state === undefined) {
+                return toolError("Nothing to update: pass text to rewrite the memory, or state to invalidate/restore it.");
+            }
+            if (p.state !== undefined && p.state !== "invalidated" && p.state !== "valid") {
+                return toolError("state must be 'invalidated' or 'valid'.");
+            }
+            const config = manageConfig();
+            if (!config || !config.api_url)
+                return toolError(NOT_CONFIGURED);
+            const bank = manageBank(config, p.bank);
+            if (!bank)
+                return toolError(NO_BANK);
+            try {
+                await updateMemory(config, bank, p.memory_id, {
+                    text: p.text,
+                    context: p.context,
+                    factType: p.fact_type,
+                    entities: p.entities,
+                    state: p.state,
+                    reason: p.reason,
+                });
+                const changes = [
+                    p.text !== undefined ? "text rewritten" : null,
+                    p.state !== undefined ? `state set to ${p.state}` : null,
+                ].filter(Boolean).join(", ");
+                return toolOk(`Updated memory ${p.memory_id} in ${bank} (${changes}).`, { bank, id: p.memory_id });
+            }
+            catch (e) {
+                return toolError(`Failed to update memory: ${errorMessage(e)}`);
+            }
+        }
+    });
+    pi.registerTool({
+        name: "hindsight_forget",
+        label: "Hindsight Forget",
+        description: "Forget a specific memory by marking it invalidated: it stops appearing in recall and consolidation but is kept for audit and can be restored with hindsight_update_memory (state=valid). Only use when the user asks to forget something. Only world/experience facts can be invalidated; observations are derived from source memories and disappear with them.",
+        parameters: Type.Object({
+            memory_id: Type.String({ description: "Memory unit id" }),
+            reason: Type.Optional(Type.String({ description: "Why the memory is being retired" })),
+            bank: Type.Optional(Type.String({ description: "Bank id. Defaults to the active project bank." })),
+        }),
+        async execute(_id, params) {
+            const { memory_id, reason, bank: bankArg } = params;
+            const config = manageConfig();
+            if (!config || !config.api_url)
+                return toolError(NOT_CONFIGURED);
+            const bank = manageBank(config, bankArg);
+            if (!bank)
+                return toolError(NO_BANK);
+            try {
+                await forgetMemory(config, bank, memory_id, reason?.trim() || "forgotten by user");
+                return toolOk(`Forgotten memory ${memory_id} in ${bank}. It is kept for audit and can be restored with hindsight_update_memory (state=valid).`, { bank, id: memory_id });
+            }
+            catch (e) {
+                return toolError(`Failed to forget memory: ${errorMessage(e)}`);
+            }
+        }
+    });
+    pi.registerTool({
+        name: "hindsight_delete_document",
+        label: "Hindsight Delete Document",
+        description: "Permanently delete a source document and every memory extracted from it. Irreversible, and it cascades, so only use when the user explicitly asks and has named the document. Requires confirm=true. Find document ids with hindsight_list_memories.",
+        parameters: Type.Object({
+            document_id: Type.String({ description: "Document id, e.g. session-<id> for auto-retained turns" }),
+            confirm: Type.Boolean({ description: "Must be true. Confirms the irreversible cascade delete." }),
+            bank: Type.Optional(Type.String({ description: "Bank id. Defaults to the active project bank." })),
+        }),
+        async execute(_id, params) {
+            const { document_id, confirm, bank: bankArg } = params;
+            if (confirm !== true) {
+                return toolError("Refusing to delete without confirm=true: deleting a document permanently removes every memory extracted from it.");
+            }
+            const config = manageConfig();
+            if (!config || !config.api_url)
+                return toolError(NOT_CONFIGURED);
+            const bank = manageBank(config, bankArg);
+            if (!bank)
+                return toolError(NO_BANK);
+            try {
+                const result = await deleteDocument(config, bank, document_id);
+                return toolOk(`Deleted document ${document_id} from ${bank}: ${result.memoryUnitsDeleted} memory ${result.memoryUnitsDeleted === 1 ? "unit" : "units"} removed.`, { bank, documentId: document_id, memoryUnitsDeleted: result.memoryUnitsDeleted });
+            }
+            catch (e) {
+                return toolError(`Failed to delete document: ${errorMessage(e)}`);
+            }
+        }
+    });
+    // -----------------------------------------------------------------------
     pi.on("before_agent_start", async (_event, ctx) => {
         if (recallDone) {
             log("before_agent_start: skip (recallDone=true)");
@@ -1138,7 +1676,7 @@ export default function hindsightExtension(pi) {
     // Commands
     // -----------------------------------------------------------------------
     pi.registerCommand("hindsight", {
-        description: "Hindsight memory. Usage: /hindsight [status | stats | settings | doctor]",
+        description: "Hindsight memory. Usage: /hindsight [status | stats | memories [bank] | settings | doctor]",
         handler: async (args, ctx) => {
             const config = getConfig();
             if (!config) {
@@ -1212,6 +1750,10 @@ export default function hindsightExtension(pi) {
                     return `${bank}:\n${entries}`;
                 });
                 ctx.ui.notify(lines.join("\n\n"), "info");
+                return;
+            }
+            if (argsStr === "memories" || argsStr.startsWith("memories ")) {
+                await browseMemories(ctx, config, argsStr.slice("memories".length).trim() || undefined);
                 return;
             }
             if (argsStr === "settings") {
@@ -1331,7 +1873,7 @@ export default function hindsightExtension(pi) {
                 `Global Bank: ${config.global_bank || "Not set"}`,
                 `Project Bank (Recall & Default Retain): ${getProjectBank(config)}`,
                 `Active Recall Banks: ${getRecallBanks(config).join(", ")}`,
-                `Commands: /hindsight status | stats | settings | doctor`,
+                `Commands: /hindsight status | stats | memories [bank] | settings | doctor`,
             ].join("\n");
             ctx.ui.notify(status, "info");
         },

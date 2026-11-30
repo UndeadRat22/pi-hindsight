@@ -1539,3 +1539,172 @@ describe("resolveApiKey", { skip: !extensionDepsInstalled && "extension deps not
     assert.equal(resolveApiKey({ api_url: "https://mine", api_key: "global" }, { api_url: "https://other", api_key: "project" }, {}), "project");
   });
 });
+
+// ─── memory management (browse / inspect / curate / forget) ───────────────────
+
+describe("memory management API", { skip: !extensionDepsInstalled && "extension deps not installed (run npm ci)" }, () => {
+  let listMemories: any, getMemory: any, updateMemory: any, forgetMemory: any, deleteDocument: any;
+  let resolveManageBank: any, formatMemoryList: any, formatMemory: any;
+
+  before(async () => {
+    ({
+      listMemories, getMemory, updateMemory, forgetMemory, deleteDocument,
+      resolveManageBank, formatMemoryList, formatMemory,
+    } = await import("./index.ts"));
+  });
+
+  const config = { api_url: "http://hs:8888", api_key: "k" } as any;
+
+  function jsonRes(body: unknown, status = 200) {
+    return {
+      ok: status < 400,
+      status,
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    };
+  }
+
+  test("listMemories sends filters, pagination, and auth", async () => {
+    const fetchMock = mock.fn(async () => jsonRes({ items: [{ id: "a" }], total: 42, limit: 5, offset: 10 }));
+    const page = await listMemories(config, {
+      bank: "hermes", query: "dark mode", type: "world", tags: ["agent:pi", "x"],
+      state: "valid", documentId: "session-1", limit: 5, offset: 10,
+    }, fetchMock);
+
+    assert.equal(page.total, 42);
+    assert.equal(page.items.length, 1);
+    const [url, init] = fetchMock.mock.calls[0].arguments as [string, any];
+    const u = new URL(url);
+    assert.equal(u.pathname, "/v1/default/banks/hermes/memories/list");
+    assert.equal(u.searchParams.get("q"), "dark mode");
+    assert.equal(u.searchParams.get("type"), "world");
+    assert.deepEqual(u.searchParams.getAll("tags"), ["agent:pi", "x"]);
+    assert.equal(u.searchParams.get("tags_match"), "any_strict");
+    assert.equal(u.searchParams.get("state"), "valid");
+    assert.equal(u.searchParams.get("document_id"), "session-1");
+    assert.equal(u.searchParams.get("limit"), "5");
+    assert.equal(u.searchParams.get("offset"), "10");
+    assert.equal(init.method, "GET");
+    assert.equal(init.headers.Authorization, "Bearer k");
+  });
+
+  test("tags_match can be overridden and is omitted without tags", async () => {
+    const fetchMock = mock.fn(async () => jsonRes({ items: [], total: 0, limit: 25, offset: 0 }));
+    await listMemories(config, { bank: "b", tags: ["agent:pi"], tagsMatch: "all_strict" }, fetchMock);
+    assert.equal(new URL(fetchMock.mock.calls[0].arguments[0]).searchParams.get("tags_match"), "all_strict");
+    await listMemories(config, { bank: "b" }, fetchMock);
+    assert.equal(new URL(fetchMock.mock.calls[1].arguments[0]).searchParams.has("tags_match"), false);
+  });
+
+  test("listMemories defaults to limit 25 / offset 0", async () => {
+    const fetchMock = mock.fn(async () => jsonRes({ items: [], total: 0, limit: 25, offset: 0 }));
+    await listMemories(config, { bank: "b" }, fetchMock);
+    const u = new URL(fetchMock.mock.calls[0].arguments[0]);
+    assert.equal(u.searchParams.get("limit"), "25");
+    assert.equal(u.searchParams.get("offset"), "0");
+    assert.equal(u.searchParams.has("q"), false);
+  });
+
+  test("bank ids with spaces or slashes are URL-encoded into one path segment", async () => {
+    const fetchMock = mock.fn(async () => jsonRes({ items: [], total: 0, limit: 25, offset: 0 }));
+    await listMemories(config, { bank: "my bank/x" }, fetchMock);
+    const url: string = fetchMock.mock.calls[0].arguments[0];
+    assert.ok(url.includes("/banks/my%20bank%2Fx/memories/list"), `unexpected url: ${url}`);
+  });
+
+  test("listMemories surfaces the server error body", async () => {
+    const fetchMock = mock.fn(async () => ({ ok: false, status: 403, text: async () => "  forbidden\n detail " }));
+    await assert.rejects(() => listMemories(config, { bank: "b" }, fetchMock), /HTTP 403: forbidden detail/);
+  });
+
+  test("getMemory fetches the encoded memory id", async () => {
+    const fetchMock = mock.fn(async () => jsonRes({ id: "m 1", text: "hi" }));
+    const memory = await getMemory(config, "b", "m 1", fetchMock);
+    assert.equal(memory.text, "hi");
+    const url: string = fetchMock.mock.calls[0].arguments[0];
+    assert.ok(url.endsWith("/v1/default/banks/b/memories/m%201"), `unexpected url: ${url}`);
+  });
+
+  test("updateMemory PATCHes mapped fields", async () => {
+    const fetchMock = mock.fn(async () => jsonRes({ id: "m1", state: "invalidated" }));
+    await updateMemory(config, "b", "m1", {
+      text: "new", context: "c", factType: "world", entities: ["e"], state: "invalidated", reason: "r",
+    }, fetchMock);
+    const [url, init] = fetchMock.mock.calls[0].arguments as [string, any];
+    assert.ok(url.endsWith("/banks/b/memories/m1"));
+    assert.equal(init.method, "PATCH");
+    assert.equal(init.headers["Content-Type"], "application/json");
+    assert.deepEqual(JSON.parse(init.body), {
+      text: "new", context: "c", fact_type: "world", entities: ["e"], state: "invalidated", reason: "r",
+    });
+  });
+
+  test("updateMemory refuses an edit with neither text nor state", async () => {
+    const fetchMock = mock.fn(async () => jsonRes({}));
+    await assert.rejects(() => updateMemory(config, "b", "m1", { context: "c" }, fetchMock), /pass text or state/);
+    assert.equal(fetchMock.mock.calls.length, 0);
+  });
+
+  test("forgetMemory invalidates with a reason instead of hard-deleting", async () => {
+    const fetchMock = mock.fn(async () => jsonRes({ id: "m1" }));
+    await forgetMemory(config, "b", "m1", "wrong fact", fetchMock);
+    const init: any = fetchMock.mock.calls[0].arguments[1];
+    assert.equal(init.method, "PATCH");
+    assert.deepEqual(JSON.parse(init.body), { state: "invalidated", reason: "wrong fact" });
+  });
+
+  test("deleteDocument DELETEs and reports the cascade count", async () => {
+    const fetchMock = mock.fn(async () => jsonRes({ success: true, document_id: "session-1", memory_units_deleted: 7, message: "ok" }));
+    const result = await deleteDocument(config, "b", "session-1", fetchMock);
+    assert.equal(result.memoryUnitsDeleted, 7);
+    const [url, init] = fetchMock.mock.calls[0].arguments as [string, any];
+    assert.ok(url.endsWith("/v1/default/banks/b/documents/session-1"));
+    assert.equal(init.method, "DELETE");
+  });
+
+  test("resolveManageBank prefers an explicit bank", () => {
+    assert.equal(resolveManageBank({} as any, " hermes "), "hermes");
+  });
+
+  test("formatMemoryList shows the window, id, type/state, and truncated text", () => {
+    const longText = "x".repeat(300);
+    const out = formatMemoryList({
+      total: 9,
+      limit: 2,
+      offset: 1,
+      items: [
+        { id: "m1", fact_type: "world", state: "invalidated", mentioned_at: "2026-01-02T03:04:05Z", tags: ["agent:pi"], text: longText },
+      ],
+    }, "hermes");
+    assert.match(out, /hermes: showing 2-2 of 9/);
+    assert.match(out, /2\. m1 \[world, forgotten, 2026-01-02\] tags=agent:pi/);
+    assert.ok(out.includes("…"), "long text should be truncated");
+    assert.ok(!out.includes(longText), "full text should not be dumped");
+  });
+
+  test("formatMemoryList reports an empty bank", () => {
+    assert.equal(formatMemoryList({ items: [], total: 0, limit: 25, offset: 0 }, "b"), "No memories in b.");
+  });
+
+  test("formatMemory shows document, entities, and invalidation reason", () => {
+    const out = formatMemory({
+      id: "m1", fact_type: "experience", state: "invalidated", mentioned_at: "2026-01-02T03:04:05Z",
+      document_id: "session-1", tags: ["a"], entities: ["Alice", "Bob"],
+      invalidation_reason: "superseded", text: "the fact",
+    }, "hermes");
+    assert.match(out, /type: experience \(state: invalidated\)/);
+    assert.match(out, /document: session-1/);
+    assert.match(out, /entities: Alice, Bob/);
+    assert.match(out, /invalidation reason: superseded/);
+    assert.ok(out.endsWith("the fact"));
+  });
+
+  test("formatMemory reads type from the single-memory endpoint and shows its sources", () => {
+    const out = formatMemory({
+      id: "m2", type: "observation", state: "valid", mentioned_at: "2026-01-03T04:05:06Z",
+      entities: ["user"], source_memory_ids: ["m1"], text: "derived fact",
+    }, "hermes");
+    assert.match(out, /type: observation \(state: valid\)/);
+    assert.match(out, /derived from: m1/);
+  });
+});
